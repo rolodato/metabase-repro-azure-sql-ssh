@@ -1,0 +1,25 @@
+# SSH keys and other credentials — NEVER commit
+mb_tunnel
+mb_tunnel.pub
+*.pem
+*.key
+*.ppk
+id_rsa*
+id_ed25519*
+
+# Generated state / passwords
+state.env
+*.env
+!*.env.example
+*.pw
+*.secret
+secrets*
+
+# Local scratch / runtime artifacts
+.make_host.sh
+.sshd133_*
+*.err
+*.log
+
+# OS cruft
+.DS_Store
