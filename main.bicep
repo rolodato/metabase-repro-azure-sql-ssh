@@ -2,6 +2,7 @@
 //   1. a regular Azure SQL Database   (the "normal" SQL server)
 //   2. an Azure SQL Managed Instance   (public endpoint, where the problem shows up)
 //   3. an SSH tunnel host (a public container) that both sit behind
+//   4. a second SSH tunnel host, a VM INSIDE the MI VNet, for the MI *private* endpoint (:1433)
 // You drive the actual Metabase connections yourself; this only builds the infra.
 //
 //   az group create -n mb-sql-tunnel-repro -l centralus
@@ -25,6 +26,13 @@ param sshPublicKey string
 
 @description('Source allowed to the MI public endpoint (port 3342): a service tag ("Internet", "AzureCloud") or a single CIDR. Default "Internet" works for both the tunnel host and a direct Metabase connection; tighten to your tunnel host egress + Metabase egress IPs for anything real.')
 param miAllowedSource string = 'Internet'
+
+@description('Enable the MI public data endpoint (<name>.public.<zone>.database.windows.net:3342). Off = VNet-local endpoint only.')
+param miPublicEndpoint bool = false
+
+@allowed([ 'Proxy', 'Redirect' ])
+@description('MI connection type for the VNet-local endpoint. Redirect (the Azure default) breaks SSH tunnels: the driver reconnects to the node IP outside the tunnel. Proxy keeps everything on :1433 through the gateway. The public endpoint is always proxy.')
+param miConnectionType string = 'Redirect'
 
 @description('Use the free Azure SQL Database offer ($0). One free DB per subscription+region; set false if already used.')
 param useFreeDb bool = true
@@ -115,6 +123,8 @@ resource vnet 'Microsoft.Network/virtualNetworks@2023-11-01' = {
           routeTable: { id: rt.id }
         }
       }
+      // Second subnet for the in-VNet tunnel VM (needed to reach the MI *private* endpoint).
+      { name: 'tunnel-subnet', properties: { addressPrefix: '10.0.1.0/24' } }
     ]
   }
 }
@@ -130,8 +140,8 @@ resource mi 'Microsoft.Sql/managedInstances@2023-08-01' = {
     licenseType: 'BasePrice'
     storageSizeInGB: 32
     vCores: 4
-    publicDataEndpointEnabled: true    // gives the <name>.public.<zone>...:3342 endpoint
-    proxyOverride: 'Proxy'
+    publicDataEndpointEnabled: miPublicEndpoint
+    proxyOverride: miConnectionType
     requestedBackupStorageRedundancy: 'Local'
   }
 }
@@ -167,13 +177,23 @@ resource sshd 'Microsoft.ContainerInstance/containerGroups@2023-05-01' = {
 
 // ---------------- outputs: what to type into Metabase ----------------
 var miZone = split(mi.properties.fullyQualifiedDomainName, '.')[1]
+// ---------------- 4. SSH tunnel host INSIDE the VNet (VM) ----------------
+// The MI private endpoint <mi>.<zone>.database.windows.net:1433 only resolves/routes inside the VNet,
+// so the public ACI host above cannot reach it. This VM can. See tunnel-vm.bicep.
+module tunnelVm 'tunnel-vm.bicep' = {
+  name: 'tunnel-vm'
+  params: { location: location, vnetName: vnet.name, sshPublicKey: sshPublicKey }
+}
+
 output regular_sql_host string = sqlServer.properties.fullyQualifiedDomainName
 output regular_sql_port int = 1433
 output regular_sql_server_shortname string = sqlServerName   // the @suffix for the SQL DB username
-output managed_instance_host string = '${miName}.public.${miZone}.database.windows.net'
+output managed_instance_host string = miPublicEndpoint ? '${miName}.public.${miZone}.database.windows.net' : ''   // empty when the public endpoint is off
 output managed_instance_port int = 3342
 output managed_instance_shortname string = miName            // the @suffix for the MI username / login name
 output ssh_tunnel_host string = sshd.properties.ipAddress.ip
 output ssh_tunnel_port int = 2222
 output ssh_tunnel_user string = 'root'
 output admin_login string = adminLogin
+output managed_instance_private_host string = mi.properties.fullyQualifiedDomainName   // :1433, VNet-only
+output vnet_tunnel_host string = tunnelVm.outputs.publicIp                              // ssh user azureuser, port 22

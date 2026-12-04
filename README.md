@@ -5,6 +5,7 @@ Deploys the infrastructure to reproduce the Metabase ⇄ Azure SQL ⇄ SSH-tunne
 1. **A regular Azure SQL Database** (serverless) — the "normal" SQL server.
 2. **An Azure SQL Managed Instance** (public endpoint on 3342) — where the problem appears.
 3. **An SSH tunnel host** — a public container both of the above sit behind.
+4. **A second SSH tunnel host inside the MI VNet** (a small VM, `tunnel-vm.bicep`) — for the MI *private* endpoint.
 
 You create the Metabase connections and observe the behaviour yourself; this only builds the infra.
 
@@ -19,7 +20,7 @@ az deployment group create -g mb-sql-tunnel-repro -f main.bicep \
 
 The Managed Instance takes ~30 min. Add `--no-wait` and poll `az sql mi show -g mb-sql-tunnel-repro -n <miName> --query state`.
 
-Parameters worth knowing: `location` (new SQL servers/MIs are capacity-closed in some big regions; `centralus` has worked), `useFreeDb` (default true — the $0 SQL DB offer, one per subscription+region; set `false` if already used), `miAllowedSource` (default `Internet`; tighten to your tunnel host's egress + Metabase egress IPs for anything real).
+Parameters worth knowing: `miConnectionType` (default `Redirect` = Azure's default, which breaks SSH tunnels; `Proxy` makes them work), `miPublicEndpoint` (default `false`; `true` adds the `.public.` hostname on 3342, always proxy), `location` (new SQL servers/MIs are capacity-closed in some big regions; `centralus` has worked), `useFreeDb` (default true — the $0 SQL DB offer, one per subscription+region; set `false` if already used), `miAllowedSource` (default `Internet`; tighten to your tunnel host's egress + Metabase egress IPs for anything real).
 
 When it finishes, read the connection values:
 
@@ -56,6 +57,38 @@ ALTER ROLE db_datareader ADD MEMBER [mbadmin@<managed_instance_shortname>];
 
 Now username `mbadmin@<managed_instance_shortname>` through the tunnel → **works**: the `@server` routes, and a login by that exact name now authenticates.
 
+**4. Managed Instance *private* endpoint via an in-VNet tunnel — same behaviour as 2/3.**
+Most customers don't use the `public` hostname. An MI has two endpoints:
+
+| Hostname | Port | Reachable from | Default connection type |
+|---|---|---|---|
+| `<mi>.<zone>.database.windows.net` | 1433 | inside the VNet only (or peered / VPN) | Redirect |
+| `<mi>.public.<zone>.database.windows.net` | 3342 | the internet, if `publicDataEndpointEnabled` | Proxy |
+
+The public ACI tunnel host can't reach the private one, so `main.bicep` also deploys `mb-tunnel-vm` into a
+second subnet of the MI VNet. Tunnel host = `vnet_tunnel_host`, port `22`, user `azureuser`, key `mb_tunnel`;
+DB host = `managed_instance_private_host`, port `1433`, db `master`.
+With `miConnectionType=Proxy`:
+- Username `mbadmin` → `Cannot open server "localhost"` (40532), exactly like scenario 2.
+- Username `mbadmin@<managed_instance_shortname>` with the scenario-3 login → **works**.
+
+With `miConnectionType=Redirect` (the default here, and Azure's default) → **nothing works through the tunnel**,
+whatever the username. The gateway answers the login with a redirect to the node's private IP, e.g.
+`unable to open tcp connection with host '10d0d0d12.tr45880.centralus1-a.worker.database.windows.net:1433': dial tcp 10.0.0.12:1433: i/o timeout`
+(sqlcmd) or `The TCP/IP connection to the host localhost, port <n> has failed … unexpected pre-login response` / `Timed out after 10.0 s`
+(Metabase). The driver opens that second connection itself, outside the tunnel. The same login from the tunnel VM
+*without* a tunnel works, because the VM is inside the VNet.
+
+Two things to check on a customer MI using the private endpoint:
+- `az sql mi show --query proxyOverride` must be `Proxy`. In `Redirect` (the VNet-local default since Oct 2025;
+  `Default` is now an alias for it) the gateway tells the client to reconnect to the node's private IP on port 1433;
+  the JDBC driver does that itself, *outside* the tunnel, and Metabase can't reach a private IP. This repro sets
+  `proxyOverride: 'Proxy'`. The public endpoint (:3342) always uses proxy, which is why scenario 2/3 never hit this.
+  Docs: https://learn.microsoft.com/azure/azure-sql/managed-instance/connection-types-overview and
+  https://learn.microsoft.com/azure/azure-sql/managed-instance/public-endpoint-overview
+- Metabase connects to `localhost`, so the server certificate name doesn't match. Set **Use a secure connection (SSL)**
+  on and add `trustServerCertificate=true` to *Additional JDBC options*, or the TLS handshake fails before login.
+
 (Bonus — no tunnel at all: point Metabase straight at `managed_instance_host:3342` with plain `mbadmin`. It just works, because the gateway gets the real server name directly. Requires `miAllowedSource` to permit Metabase's egress IPs.)
 
 ## Why
@@ -68,4 +101,4 @@ The tunnel makes Metabase connect to `localhost`, so Azure's gateway can't tell 
 az group delete -n mb-sql-tunnel-repro --yes --no-wait
 ```
 
-The Managed Instance (~$0.74/hr) and the container (~$0.05/hr) bill while running; the SQL Database is free with `useFreeDb`. Billing stops as soon as the delete is triggered.
+The Managed Instance (~$0.74/hr), the container (~$0.05/hr) and the tunnel VM (~$0.07/hr) bill while running; the SQL Database is free with `useFreeDb`. Billing stops as soon as the delete is triggered.
